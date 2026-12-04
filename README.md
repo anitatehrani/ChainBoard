@@ -12,17 +12,16 @@ Master's thesis project, Università di Genova (DIBRIS). Advisor: Prof. Marina R
 ## What it does
 
 - **Projects and roles, enforced by the chaincode.** Create a project, add people as owner, admin or contributor. The ledger itself decides who may do what: only owners and admins add members or archive tasks, only the owner archives a project, contributors work on tasks assigned to them or unassigned, and non-members can do nothing. The UI explains disabled buttons, but the chaincode is the authority.
-- **Verifiable history.** "Verify audit trail" on any task or project checks every transaction against the peer, computes a SHA-256 digest chain over the whole history, and lets you download the report. `npm run verify-audit -- report.json` re-checks it offline: any edited, removed or re-ordered record is detected.
+- **Tamper-evident, verifiable history.** Every task, project and account has a history built from Fabric's `getHistoryForKey`, shown as sentences such as "Status To Do → In Progress" or "Sam joined as admin". "Verify audit trail" checks every transaction against the peer, computes a SHA-256 digest chain over the whole history, and lets you download the report. `npm run verify-audit -- report.json` re-checks it offline: any edited, removed, inserted or re-ordered record is detected.
 - **Boards read from the ledger.** A project's board is loaded from the chaincode (`getProjectTasks`), so it never depends on what one browser remembers.
 - **Kanban board.** To Do, In Progress and Done columns with drag and drop. Overdue, done and archived tasks are visible at a glance, in words as well as colour.
 - **Tasks.** Priorities, due dates, assignees, comments and file attachments (stored on IPFS).
-- **Tamper-evident audit trail.** Every task, project and account has a history built from Fabric's `getHistoryForKey`. The app turns it into sentences such as "Status To Do → In Progress" or "Sam joined as admin".
 - **Real accounts.** Sign up and sign in with email or username, Google sign-in, optional email confirmation, password change, and an on-chain security log per account.
 - **Profile and settings.** A read-only profile (roles, teammates), light/dark/system theme, text size, reduced motion, and automatic refresh of the open screen.
 
 ## Why a blockchain
 
-A project tracker is only as trustworthy as its history. In a normal database an administrator can quietly change a status, a due date or a comment. Here each change is an endorsed transaction on a permissioned ledger, so any reader can verify the full sequence of changes and nobody can rewrite it afterwards.
+A project tracker is only as trustworthy as its history. In a normal database an administrator can quietly change a status, a due date or a comment. Here each change is an endorsed transaction on a permissioned ledger, so the earlier versions stay on the ledger and any attempt to rewrite the history is detected.
 
 ## Architecture
 
@@ -58,12 +57,19 @@ Design rules the chaincode follows: it is **deterministic** (no hashing, randomn
 With the prerequisites below installed and Docker running, from the repository folder:
 
 ```bash
-bash start.sh            # network + chaincode (if none is running), IPFS, backend, frontend, demo data
-bash start.sh --fresh    # wipe and recreate the ledger first
-bash stop.sh             # stop backend and frontend  (add --all to also stop IPFS and the Fabric network)
+bash start.sh              # Fabric network + chaincode, IPFS, backend, frontend
+bash start.sh --fresh      # wipe and recreate the ledger first, then load the demo data
+bash start.sh --seed       # also load the demo data into a running network
+bash start.sh --no-ipfs    # skip IPFS (attachments will not work)
+bash start.sh --help       # list the options
+
+bash stop.sh               # stop backend and frontend
+bash stop.sh --all         # also stop IPFS and the Fabric network
 ```
 
-Open <http://localhost:5173> and sign in as `anita.tehrani` (see the demo data section). Logs are in `.run/`. The script reuses a network that is already running, so starting again after a reboot of the dev servers takes seconds; a network that was shut down is recreated and the demo data loaded again. The step-by-step version below is what the script does.
+`start.sh` starts everything in order: it checks Docker and Node.js, reuses a Fabric network that is already running (or creates one and deploys the `pmcc` chaincode), starts the IPFS daemon, installs the dependencies, and starts the backend on port 3000 and the frontend on port 5173. When it creates a new, empty ledger, it also loads the demo data. Logs are written to `.run/` (`backend.log`, `frontend.log`, `ipfs.log`, `network.log`).
+
+Open <http://localhost:5173> and sign in as `anita.tehrani` (see the demo data section). The step-by-step version below is what the script does.
 
 ### Prerequisites
 
@@ -136,20 +142,22 @@ Boards load their tasks from the ledger, so the seeded tasks appear as soon as y
 ## Tests
 
 ```bash
-cd pm-backend  && npm install && npm test
-cd pm-frontend && npm test
+cd pm-backend  && npm install && npm test     # 176 tests, about 8 s
+cd pm-frontend && npm install && npm test     # 102 tests, under 1 s
 ```
 
-The backend tests run the **real chaincode** (`pm-chaincode/index.js`) on an in-memory mock stub behind the real Express app, so no Fabric network is needed. They cover sign-up and sign-in, sessions, CSRF, rate limiting, password rules (including a client/server parity check), Google sign-in, email confirmation, ownership from the session, role-based permissions, the audit digest chain, and the task and project rules. The frontend tests cover the decision logic of every screen with Node's built-in runner, no browser needed.
+**278 automated tests, all passing.** The backend tests run the **real chaincode** (`pm-chaincode/index.js`) on an in-memory mock stub behind the real Express app, so no Fabric network is needed. They cover sign-up and sign-in, sessions, CSRF, rate limiting, password rules (including a client/server parity check), Google sign-in, email confirmation, ownership from the session, role-based permissions, the audit digest chain, and the task and project rules. The frontend tests cover the decision logic of every screen with Node's built-in runner, no browser needed.
 
 ## Evaluation
 
 ```bash
-cd pm-backend && npm run benchmark     # write/read latency, throughput by concurrency, MVCC contention
-npm run verify-audit -- audit-task-demo-t01.json    # offline check of a downloaded audit report
+cd pm-backend
+npm run benchmark                                      # write/read latency, throughput, MVCC contention
+npm run verify-audit -- audit-task-demo-t08.json       # offline check of a downloaded audit report
+node scripts/demo-tamper.js audit-task-demo-t08.json   # alter copies of the report and see them rejected
 ```
 
-Method, how to report results, and the threat model (what the blockchain does and does not protect against) are in [`pm-backend/docs/EVALUATION.md`](pm-backend/docs/EVALUATION.md).
+On the test laptop, a write takes about 2.1 s (mostly the orderer's 2 s batch timeout), a read about 30 ms, and throughput grows from 0.48 to 3.73 tx/s between 1 and 8 concurrent clients. The full results, the test environment and the threat model (what the blockchain does and does not protect against) are in [`pm-backend/docs/EVALUATION.md`](pm-backend/docs/EVALUATION.md).
 
 ## Security summary
 
@@ -159,8 +167,11 @@ Passwords are hashed with scrypt (salted, off-chain) and only the hash is stored
 
 ```
 pm-chaincode/    Fabric chaincode (JavaScript, fabric-shim)
-pm-backend/      Express API, lib/ (passwords, sessions, ledger adapter, mailer…), test/, scripts/seed-demo.js, AUTH.md
+pm-backend/      Express API, lib/ (passwords, sessions, ledger adapter, audit, mailer…), test/,
+                 scripts/ (seed-demo, benchmark, verify-audit, demo-tamper), AUTH.md, docs/EVALUATION.md
 pm-frontend/     React + Vite client, src/*Logic.js (+ tests), src/components, src/design/tokens.css, docs/DESIGN.md
+start.sh         start the whole system (see Quick start)
+stop.sh          stop it
 ```
 
 More documentation: [`pm-backend/AUTH.md`](pm-backend/AUTH.md) (authentication design), [`pm-backend/docs/EVALUATION.md`](pm-backend/docs/EVALUATION.md) (benchmark method and threat model) and [`pm-frontend/docs/DESIGN.md`](pm-frontend/docs/DESIGN.md) (design decisions per screen).

@@ -1,79 +1,115 @@
-# ChainBoard: evaluation method and threat model
+# ChainBoard: evaluation and threat model
 
-Material for the thesis evaluation chapter. Nothing here has numbers yet: run the benchmark on your own machine and paste the results.
+This document summarizes how ChainBoard was evaluated and which threats it does and does not address. The full discussion is in Chapter 5 of the thesis.
 
-## 1. Performance evaluation
+## 1. Test environment
 
-### What is measured
+All measurements were taken on one laptop that hosted the Fabric test network, a local IPFS node, the backend and the frontend.
 
-`npm run benchmark` (in `pm-backend`, with the network, chaincode and backend running) sends real requests through the backend to the Fabric network. Every write is a complete transaction: proposal, endorsement, ordering, validation, commit. The script creates its own throw-away account and project (`bench-…`) and never touches other data.
+| Item | Value |
+|---|---|
+| CPU | Intel Core i5-1335U (13th gen), 12 logical CPUs |
+| RAM available to WSL | 7.6 GiB |
+| Operating system | Windows 11, WSL2 with Ubuntu 24.04.1 LTS |
+| Docker, Node.js | 26.0.0, 20.20.2 |
+| Hyperledger Fabric | 2.5.16 |
+| Peers, orderers | 2 peers (one per organization), 1 orderer |
+| Batch timeout of the orderer | 2 s (test network default) |
+| IPFS (Kubo) | 0.29.0 |
 
-| Phase | What it does | What it shows |
-|---|---|---|
-| Write latency | `createTask`, one request at a time | The cost of one transaction end to end (p50, p95, max) |
-| Write throughput | the same, with 1, 2, 4, 8 concurrent requests on different keys | How throughput scales until the ordering service or block timeout dominates |
-| Contention | 8 writers editing the same task at once | Fabric's optimistic concurrency: one write per block wins, the rest get an MVCC read conflict (reported as HTTP 409 "ledger was busy") |
-| Read latency | `GET` one task, `GET` all tasks of a project | Queries do not need ordering, so they are much faster; the project query is a range scan |
+## 2. Automated tests
 
-Settings: `WRITES=100 READS=300 LEVELS=1,2,4,8,16 CONTENDERS=8 npm run benchmark`. Output: a table in the terminal plus `benchmark-results.json` and `benchmark-results.csv` (the JSON includes the machine description).
+```bash
+cd pm-backend  && npm test     # 176 tests, about 8 s
+cd pm-frontend && npm test     # 102 tests, under 1 s
+```
 
-### How to run it for the thesis
+The backend tests start the real Express application and replace only the ledger adapter with an in-memory ledger that loads the real chaincode (`pm-chaincode/index.js`). The rules under test are therefore exactly those that run on the peers. The frontend tests check the decision logic of each screen (`src/*Logic.js`) without a browser.
 
-1. Close other heavy programs. Run on a fresh network (`./network.sh down`, then up and deploy) so the ledger size is the same each time.
-2. Run the benchmark **at least 3 times** and report the median run (or mean and standard deviation of the p50). Never report a single run.
-3. Record the environment: CPU model and core count, RAM, WSL2 or native Linux, Docker version, Fabric version, block batch timeout (the test network default is 2 seconds, which sets a floor on write latency), number of peers and orderers.
-4. Report latencies as p50 and p95, not only the mean, and always report the number of failures.
+| Area | Tests |
+|---|---|
+| Projects, tasks, transitions, ownership from the session | 18 |
+| Permissions (every role and action) | 14 |
+| History, digest chain and audit verification | 17 |
+| Accounts: sign-up, sign-in, sessions, passwords, Google, e-mail | 98 |
+| Security: CSRF, headers, route protection, rate limits, bad input | 24 |
+| Benchmark statistics helpers | 5 |
+| **Backend total** | **176** |
+| Frontend decision logic (14 files) | 102 |
+| **Total** | **278** (all passing) |
 
-### Expected shape (to check against your numbers, not to quote)
+The functional scenarios of the thesis (F1–F11) were also run on the real Fabric network. The storage of attachments on IPFS is checked only there, because the automated tests run without an IPFS node.
 
-- Writes are dominated by the ordering service's **batch timeout**, so a single write usually takes about as long as the timeout plus endorsement and commit time. Throughput rises with concurrency because several transactions share a block, then flattens.
-- Reads take a few milliseconds to tens of milliseconds, far below writes.
-- Under contention on one key, roughly one writer per block succeeds. This is correct behaviour and a design constraint: avoid hot keys (the chaincode already uses one key per task and per account, and index keys written in the same transaction).
+## 3. Audit verification
 
-### Comparison with a conventional database (recommended for the discussion)
+```bash
+cd pm-backend
+npm run verify-audit -- audit-task-demo-t08.json     # check a downloaded report offline
+node scripts/demo-tamper.js audit-task-demo-t08.json # show what happens when a copy is altered
+```
 
-The same API against a conventional database would show lower latency and higher throughput. State this honestly and argue what the extra cost buys: tamper-evident history, no single administrator who can rewrite it, and multi-organisation trust. A suitable baseline is the same benchmark against a PostgreSQL-backed version of one endpoint (`createTask`); this repository does not include that baseline, so describe it as future work or add it yourself.
+`demo-tamper.js` makes four altered copies of a report in memory: it edits a field, deletes a record, swaps two records and inserts a fake record. The verifier rejects each of them and points to the first record whose digest no longer matches.
 
-### Limits of this measurement
+## 4. Performance
 
-- It measures the whole stack (browser-free HTTP client, Express, gateway, a single-machine test network), not Fabric alone.
-- The test network runs 2 peers and 1 orderer on one machine, so it says nothing about a geographically distributed deployment.
-- The load generator and the network share the same CPU.
+```bash
+cd pm-backend && npm run benchmark
+# options: WRITES=40 READS=200 LEVELS=1,2,4,8 CONTENDERS=8 BASE_URL=http://localhost:3000
+```
 
-## 2. Threat model
+The script sends real HTTP requests through the backend, so each write goes through endorsement, ordering and commit. It uses its own temporary account and project and does not touch other data. Results are printed and saved to `benchmark-results.json` and `benchmark-results.csv`. The benchmark was run three times, and the tables report the median of the three runs.
 
-### Assets
+**Single operations**
 
-Account records (including password hashes), projects and memberships, tasks, comments, attachment references, and above all the **history** of every change.
+| Operation | p50 (ms) | p95 (ms) | Failed |
+|---|---:|---:|---:|
+| Write one task (`createTask`) | 2087 | 2129 | 0 / 40 |
+| Read one task | 30 | 44 | 0 / 200 |
+| Read all tasks of a project | 30 | 57 | 0 / 200 |
 
-### Trust assumptions
+**Write throughput with concurrent clients (different tasks)**
 
-- The Fabric network (peers, orderer, certificate authority) is operated honestly enough that no single party controls endorsement and ordering.
-- The **backend is a trusted gateway**: it holds the organisation's Fabric identity, verifies the user's login session, and tells the chaincode who the acting person is.
-- Browsers are untrusted.
+| Clients | Throughput (tx/s) | p50 (ms) | p95 (ms) |
+|---:|---:|---:|---:|
+| 1 | 0.48 | 2076 | 2099 |
+| 2 | 0.95 | 2101 | 2124 |
+| 4 | 1.89 | 2116 | 2142 |
+| 8 | 3.73 | 2143 | 2172 |
 
-### What the blockchain protects against
+**Contention:** when 8 clients edited the same task at once, 1 edit was committed and 7 were rejected by Fabric's MVCC check, in all three runs. The backend returns these as HTTP 409, so the user can try again.
+
+**Interpretation**
+
+- A write takes about 2.1 s. This is mostly the orderer's 2 s batch timeout, plus about 100 ms for endorsement, validation and commit.
+- A read takes about 30 ms, because one peer answers from its local state.
+- Throughput doubles with the number of clients, because writes sent in the same 2 s window share a block. At 8 clients the limit had not been reached.
+- Everything ran on one machine, with the load generator sharing the CPU. These figures therefore give an approximate idea of the cost of each operation, not the maximum performance of Fabric.
+
+## 5. Threat model
+
+**Trust assumptions**
+
+- Browsers are not trusted. Every rule is checked again by the chaincode.
+- The backend is trusted. It holds the organization's Fabric identity, verifies the login session and tells the chaincode who is acting.
+- No single party controls both the endorsing peers and the ordering service.
+
+**What the design protects against**
 
 | Threat | Protection |
 |---|---|
-| An administrator or database operator quietly changes a status, due date or comment | Every change is an endorsed transaction; the previous versions stay in the history and cannot be removed. The audit report's SHA-256 digest chain and the per-transaction ledger check make an altered history detectable |
-| Someone rewrites history in a copy of the data | The downloaded audit report can be re-verified offline (`npm run verify-audit -- file.json`); any edit breaks the digests |
-| Two people claim the same username, phone number or Google account | Uniqueness is enforced by index keys written in the same transaction as the account; Fabric's MVCC check rejects the second writer |
-| A user performs an action their role does not allow, even if the backend has a bug | The **chaincode** checks the role of the acting person for every state-changing call (owner, admin, contributor, non-member) |
-| Non-deterministic behaviour breaking endorsement | The chaincode uses no clocks, randomness or hashing; timestamps come from the transaction |
+| Someone quietly changes a status, due date or comment | Every change is a new endorsed transaction, and the earlier versions remain in the history |
+| Someone edits a downloaded copy of the history | The digest chain no longer matches, and `verify-audit` points to the first altered record |
+| A user performs an action that their role does not allow, even through the API or because of a backend bug | The chaincode checks the role of the acting person on every write |
+| Two accounts claim the same username, phone number or Google account | Index keys are written in the same transaction, and Fabric's MVCC check rejects the second writer |
+| An attached file is replaced | The file is identified by its CID; different bytes produce a different CID |
 
-### What it does not protect against (be honest about these)
+**Remaining risks**
 
-| Threat | Why it remains | Mitigation or future work |
-|---|---|---|
-| **A compromised or malicious backend** | Fabric sees only the backend's organisation identity, so the chaincode must trust the actor id the backend sends. A hacked backend could claim to be the owner | Per-user Fabric identities (one certificate per person, issued by the Fabric CA) so the chaincode reads the caller from `ctx.clientIdentity`; or multi-organisation endorsement of sensitive actions |
-| A malicious **organisation** controlling all endorsers | The test network has two organisations but a single trust domain here | An endorsement policy requiring both organisations for critical transactions |
-| Stolen login session or password | Standard web risk | scrypt hashing, HttpOnly SameSite cookie, hashed session tokens, rate limiting, CSRF check, password change signs out other devices |
-| Reading data | Reads are not restricted by role (any signed-in user can read a project by its ID) | Role-checked reads, or Fabric private data collections |
-| Attachment bytes changing or disappearing | IPFS addresses content by hash, so changed bytes get a different CID, but nothing forces anyone to keep the file | Pinning, and verifying the CID on download |
-| Privacy: ledger data is permanent | A name or comment written to the ledger cannot be erased, which conflicts with a "right to erasure" | Keep personal data off-chain or in private data collections; store only hashes on-chain |
-| Denial of service | A flood of transactions slows ordering | Rate limiting at the backend, ordering-service limits |
-
-### The actor-id design choice, in one paragraph
-
-Fabric's gateway authenticates the **client organisation**, not each end user. ChainBoard therefore authenticates people at the backend (login session), and passes the person's email to the chaincode as the *actor*, which the chaincode checks against the project's member roles. The ledger enforces the *rules* (who may do what), and the backend is trusted to say *who* is asking. The honest next step would be one Fabric identity per user.
+| Threat | Why it remains, and how it could be fixed |
+|---|---|
+| Compromised backend | Fabric sees only the organization, so the chaincode trusts the backend about who is acting. Fix: one Fabric certificate per person |
+| One organization controls all endorsers | The test network has two organizations but one trust domain. Fix: require both organizations to endorse critical actions |
+| Stolen password or session | A standard web risk, reduced by scrypt hashing, HttpOnly cookies, hashed session tokens, rate limits and CSRF checks |
+| Reading without permission | Reads are not checked by role. Fix: role-checked reads or Fabric private data collections |
+| Lost attachments | The local node pins each uploaded file (`pin=true`), but no other node is obliged to keep it. Fix: a pinning service or an IPFS cluster |
+| Personal data on the ledger | Ledger data cannot be erased, which conflicts with the GDPR right to erasure. Fix: keep personal data off-chain and store only hashes |
