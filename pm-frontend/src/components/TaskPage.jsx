@@ -5,6 +5,7 @@ import { canWorkOnTask, canAssignTask, canArchiveTask, canComment } from '../per
 import { avatarColor, initial } from '../projectLogic'
 import { formatWhen } from '../auditLogic'
 import AuditVerifier from './AuditVerifier'
+import TaskAssistant from './TaskAssistant'
 import Select from './Select'
 import DatePicker from './DatePicker'
 import './task.css'
@@ -55,6 +56,7 @@ function TaskPage({
   displayName,
   archiveTask,
   newComment, setNewComment, addComment,
+  reloadTask,
   goTo
 }) {
   const [confirmArchive, setConfirmArchive] = useState(false)
@@ -338,6 +340,11 @@ function TaskPage({
             </div>
           )}
         </section>
+
+      {/* ── AI assistant (answers from the project knowledge, recorded on the ledger) ── */}
+      <TaskAssistant task={t} project={selectedProject} displayName={displayName}
+        isMember={!!selectedProject && selectedProject.members.some(m => (typeof m === 'string' ? m : m.id) === currentUser.email)}
+        onRecorded={reloadTask} />
 
       {/* ── files ── */}
       <section className="tm-sec" aria-label="Files">

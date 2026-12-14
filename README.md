@@ -17,6 +17,7 @@ Master's thesis project, Università di Genova (DIBRIS). Advisor: Prof. Marina R
 - **Kanban board.** To Do, In Progress and Done columns with drag and drop. Overdue, done and archived tasks are visible at a glance, in words as well as colour.
 - **Tasks.** Priorities, due dates, assignees, comments and file attachments (stored on IPFS).
 - **Real accounts.** Sign up and sign in with email or username, Google sign-in, optional email confirmation, password change, and an on-chain security log per account.
+- **AI task assistant with verifiable answers (RAG).** Owners and admins add the project's documents (briefs, specs, procedures: PDF, Markdown, text) to a **Knowledge** section. Inside any task, a member can ask the assistant to *explain the task*, *suggest the steps* to complete it, or answer a free question. Answers cite the exact passages they used. Every answer is **recorded on the ledger as fingerprints**: the question hash, the IPFS CID and SHA-256 of each source passage, the model and the answer hash. So anyone can later prove what the assistant said and what it was based on, even offline. See [AI task assistant](#ai-task-assistant-rag).
 - **Profile and settings.** A read-only profile (roles, teammates), light/dark/system theme, text size, reduced motion, and automatic refresh of the open screen.
 
 ## Why a blockchain
@@ -139,14 +140,49 @@ The other demo users are `marco.rossi`, `giulia.bianchi`, `sara.conti` and `luca
 
 Boards load their tasks from the ledger, so the seeded tasks appear as soon as you open a project.
 
+## AI task assistant (RAG)
+
+```mermaid
+flowchart LR
+  U["Owner / admin"] -- "upload PDF, .md, .txt" --> A["Backend"]
+  A -- "bytes" --> I["IPFS"]
+  A -- "addProjectDocument: CID + SHA-256" --> F["Ledger"]
+  A -- "text → passages → embeddings (local model)" --> X[("search index<br/>data/, a cache")]
+  M["Member, inside a task"] -- "explain / steps / question" --> A
+  A -- "task + top passages" --> C["Claude"]
+  A -- "recordAiAnswer: question hash, source CIDs + passage hashes, model, answer hash" --> F
+  A -- "full answer bundle" --> I
+```
+
+**How it works.** Uploaded documents go to IPFS, and their CID and SHA-256 are written to the project on the ledger (`addProjectDocument`), so all organizations see the same list of sources. The backend extracts the text, splits it into passages and embeds them with a small model that runs **locally** (`all-MiniLM-L6-v2` through transformers.js; document text is not sent anywhere for indexing). The index in `pm-backend/data/` is only a cache: if it is missing, documents are fetched again from IPFS and checked against the SHA-256 on the ledger before being indexed.
+
+When a member asks, the backend retrieves the best passages (vector similarity plus a keyword bonus), sends the task and those passages to Claude, keeps only the passages the answer actually cites, stores the full **answer bundle** on IPFS and on the server, and writes a **record of fingerprints** to the task (`recordAiAnswer`). The record then appears in the task's activity ("AI answer recorded") and is covered by the task's audit report and digest chain like any other change. The assistant panel re-verifies every stored answer against its ledger record when it loads.
+
+**Check an answer offline:**
+
+```bash
+cd pm-backend
+npm run verify-answer -- ans-xxxx.json audit-task-cc-02.json   # "Download answer" + "Verify audit trail" → download
+```
+
+It re-checks the audit report's digest chain, finds the answer's record in the ledger history, and re-computes the hashes of the question, the answer and every source passage. Any edited word is reported.
+
+**Setup.** Put a Claude API key in `pm-backend/.env` (`ANTHROPIC_API_KEY=…`; on a developer machine `ant auth login` also works). The model defaults to `claude-opus-5-5` (`CLAUDE_MODEL`, `CLAUDE_EFFORT` to change). The embedding model (~25 MB) is downloaded from Hugging Face on first use and cached in `pm-backend/data/models`; offline, the assistant falls back to keyword hashing (`RAG_EMBEDDER=hash` forces that). IPFS must be running. `AI_ASSISTANT=off` turns the feature off.
+
+**Upgrading an existing network:** the chaincode has three new functions (`addProjectDocument`, `retireProjectDocument`, `recordAiAnswer`), so redeploy it with a higher version, for example `./network.sh deployCC -ccn pmcc -ccp ../dpm-project/pm-chaincode -ccl javascript -ccv 1.1 -ccs 2`, or start from a fresh network.
+
+**Demo data:** after `npm run seed`, run `npm run seed-knowledge` to add a fictional *Cold-Chain Traceability Pilot* (manufacturer, carrier and distributor) with three tasks and two knowledge documents. `npm run seed-knowledge -- --ask` also asks the assistant once.
+
+**What it does not do (yet).** Scanned PDFs (no OCR), Word files, streaming answers, per-document permissions (every project member can ask from every active document), and conversations (each question stands alone). The fingerprints prove *what* was answered from *which* passages; they do not prove that the answer is correct.
+
 ## Tests
 
 ```bash
-cd pm-backend  && npm install && npm test     # 176 tests, about 8 s
-cd pm-frontend && npm install && npm test     # 102 tests, under 1 s
+cd pm-backend  && npm install && npm test     # 195 tests, about 8 s
+cd pm-frontend && npm install && npm test     # 110 tests, under 1 s
 ```
 
-**278 automated tests, all passing.** The backend tests run the **real chaincode** (`pm-chaincode/index.js`) on an in-memory mock stub behind the real Express app, so no Fabric network is needed. They cover sign-up and sign-in, sessions, CSRF, rate limiting, password rules (including a client/server parity check), Google sign-in, email confirmation, ownership from the session, role-based permissions, the audit digest chain, and the task and project rules. The frontend tests cover the decision logic of every screen with Node's built-in runner, no browser needed.
+**305 automated tests, all passing.** The backend tests run the **real chaincode** (`pm-chaincode/index.js`) on an in-memory mock stub behind the real Express app, so no Fabric network is needed. They cover sign-up and sign-in, sessions, CSRF, rate limiting, password rules (including a client/server parity check), Google sign-in, email confirmation, ownership from the session, role-based permissions, the audit digest chain, the task and project rules, and the AI assistant (knowledge documents, permissions, recorded answers and tamper detection, with an in-memory IPFS and a fake model, so no API key is needed). The frontend tests cover the decision logic of every screen with Node's built-in runner, no browser needed.
 
 ## Evaluation
 
@@ -168,7 +204,9 @@ Passwords are hashed with scrypt (salted, off-chain) and only the hash is stored
 ```
 pm-chaincode/    Fabric chaincode (JavaScript, fabric-shim)
 pm-backend/      Express API, lib/ (passwords, sessions, ledger adapter, audit, mailer…), test/,
-                 scripts/ (seed-demo, benchmark, verify-audit, demo-tamper), AUTH.md, docs/EVALUATION.md
+                 lib/rag/ (text extraction, embeddings, search index, IPFS, Claude adapter, answer records),
+                 scripts/ (seed-demo, seed-knowledge, benchmark, verify-audit, verify-answer, demo-tamper),
+                 AUTH.md, docs/EVALUATION.md
 pm-frontend/     React + Vite client, src/*Logic.js (+ tests), src/components, src/design/tokens.css, docs/DESIGN.md
 start.sh         start the whole system (see Quick start)
 stop.sh          stop it
@@ -186,6 +224,9 @@ More documentation: [`pm-backend/AUTH.md`](pm-backend/AUTH.md) (authentication d
 | "Expected: … actorId" errors | The chaincode is older than the backend (or the other way round). Redeploy the chaincode from this repository |
 | "Permission denied: …" | Working as intended: the chaincode refused an action the person's role does not allow |
 | Attachments fail to upload | IPFS daemon not running, or the CORS settings from step 2 are missing |
+| "The AI assistant is not set up" | No valid `ANTHROPIC_API_KEY` in `pm-backend/.env`; restart the backend after adding it |
+| "Expected: projectId, documentJson, actorId" or "Unknown function: addProjectDocument" | The chaincode is older than the backend: redeploy it (see AI task assistant) |
+| Knowledge upload says IPFS is not reachable | Start `ipfs daemon` (or set `IPFS_API_URL`) |
 | Engine warning about Node 18 | Upgrade to Node 20 or newer |
 
 ## Author

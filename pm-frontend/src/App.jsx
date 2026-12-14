@@ -425,6 +425,24 @@ function App() {
     } else notify(taskData.error, 'error')
   }
 
+  // Quiet refresh of the open task (no loading state), e.g. after the assistant
+  // recorded an answer, so the activity list shows the new ledger record.
+  async function reloadTask() {
+    const id = selectedTask && selectedTask.taskId
+    if (!id) return
+    try {
+      const [taskRes, histRes] = await Promise.all([
+        authFetch(`${API}/tasks/${id}`),
+        authFetch(`${API}/tasks/${id}/history`)
+      ])
+      if (taskRes.ok && histRes.ok) {
+        const [taskData, histData] = await Promise.all([taskRes.json(), histRes.json()])
+        setSelectedTask(cur => (cur && cur.taskId === id ? taskData : cur))
+        setHistory(histData)
+      }
+    } catch { /* the next automatic refresh will catch up */ }
+  }
+
   async function loadTaskAndHistory() {
     if (!loadTaskId) return
     await openTask(loadTaskId)
@@ -767,6 +785,7 @@ function App() {
           showProjectHistory={showProjectHistory} projectHistory={projectHistory}
           nameMap={nameMap} displayName={displayName} setDisplayName={setDisplayName}
           userDirectory={userDirectory} boardTasks={boardTasks} statusMeta={statusMeta}
+          setSelectedProject={setSelectedProject}
           goTo={goTo}
         />
       )}
@@ -799,6 +818,7 @@ function App() {
           displayName={displayName}
           archiveTask={archiveTask}
           newComment={newComment} setNewComment={setNewComment} addComment={addComment}
+          reloadTask={reloadTask}
           goTo={goTo}
         />
       </TaskDrawer>

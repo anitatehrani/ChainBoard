@@ -15,7 +15,7 @@ const STRONG = 'Zebra!Coffee#2025x';
 
 // Starts a real HTTP server around the real app, backed by the real chaincode
 // on a mock stub. `clock` lets a test move time forward (session expiry etc.).
-async function startTestApp({ config = {}, googleProfiles = null } = {}) {
+async function startTestApp({ config = {}, googleProfiles = null, rag = null } = {}) {
     const clock = { ms: Date.now() };
     const ledger = new MockLedger({ clock: () => Math.floor(clock.ms / 1000) });
     const store = new Store({ now: () => clock.ms });
@@ -31,8 +31,10 @@ async function startTestApp({ config = {}, googleProfiles = null } = {}) {
         }
         : null;
 
+    // rag: optional factory (ledger) => RAG service, for the assistant tests
+    const ragService = typeof rag === 'function' ? rag(ledger) : rag;
     const app = createApp({
-        ledger, store, mailer,
+        ledger, store, mailer, rag: ragService,
         config: {
             googleClientId: googleProfiles ? 'test-client-id.apps.googleusercontent.com' : null,
             googleVerifier,
@@ -104,7 +106,7 @@ async function startTestApp({ config = {}, googleProfiles = null } = {}) {
         fs.rmSync(previewDir, { recursive: true, force: true });
     }
 
-    return { app, ledger, store, clock, request, signUp, close, origin, previewDir };
+    return { app, ledger, store, clock, request, signUp, close, origin, previewDir, rag: ragService };
 }
 
 module.exports = { startTestApp, STRONG };

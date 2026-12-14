@@ -109,6 +109,42 @@ function historyTime(result) {
     return secs ? new Date(secs * 1000).toISOString() : '';
 }
 
+// Shape checks for the RAG records (the backend computes the hashes; the ledger
+// only refuses anything that does not look like a fingerprint).
+const HEX64 = /^[0-9a-f]{64}$/;
+const SAFE_ID = /^[A-Za-z0-9._:-]{1,80}$/;
+const AI_KINDS = ['explain', 'steps', 'ask'];
+function knowledgeDocProblem(d) {
+    if (!d || typeof d !== 'object') return 'Document must be an object';
+    if (!SAFE_ID.test(d.docId || '')) return 'Document id is invalid';
+    if (typeof d.fileName !== 'string' || !d.fileName.trim() || d.fileName.length > 200) return 'File name is invalid';
+    if (typeof d.cid !== 'string' || !d.cid || d.cid.length > 120) return 'IPFS CID is invalid';
+    if (!HEX64.test(d.sha256 || '')) return 'SHA-256 must be 64 lowercase hex characters';
+    if (!Number.isInteger(d.size) || d.size < 0) return 'Size is invalid';
+    if (typeof d.mimeType !== 'string' || d.mimeType.length > 100) return 'MIME type is invalid';
+    return null;
+}
+function aiRecordProblem(r, project) {
+    if (!r || typeof r !== 'object') return 'Record must be an object';
+    if (!SAFE_ID.test(r.answerId || '')) return 'Answer id is invalid';
+    if (!AI_KINDS.includes(r.kind)) return `Kind must be one of: ${AI_KINDS.join(', ')}`;
+    if (!HEX64.test(r.questionSha256 || '') || !HEX64.test(r.answerSha256 || '')) return 'Question and answer hashes must be SHA-256 hex';
+    if (typeof r.model !== 'string' || !r.model || r.model.length > 100) return 'Model is invalid';
+    if (typeof r.promptVersion !== 'string' || !r.promptVersion || r.promptVersion.length > 40) return 'Prompt version is invalid';
+    if (r.answerCid !== undefined && (typeof r.answerCid !== 'string' || r.answerCid.length > 120)) return 'Answer CID is invalid';
+    if (!Array.isArray(r.sources) || r.sources.length > 20) return 'Sources must be a list of at most 20 passages';
+    const docs = new Map((project.knowledge || []).map(d => [d.docId, d]));
+    for (const s of r.sources) {
+        const doc = s && docs.get(s.docId);
+        if (!doc) return `Source document ${s && s.docId} is not in the project knowledge`;
+        if (doc.retired) return `Source document ${doc.docId} is retired`;
+        if (s.cid !== doc.cid) return `Source CID does not match document ${doc.docId}`;
+        if (!Number.isInteger(s.chunk) || s.chunk < 0) return 'Source passage number is invalid';
+        if (!HEX64.test(s.chunkSha256 || '')) return 'Source passage hash must be SHA-256 hex';
+    }
+    return null;
+}
+
 const PMChaincode = class {
 
     // Loads a project or returns null. Used by the permission checks.
@@ -146,6 +182,11 @@ const PMChaincode = class {
 
         // File functions
         if (fcn === 'attachFile')        return this.attachFile(stub, params);
+
+        // Knowledge documents and AI answer records (RAG assistant)
+        if (fcn === 'addProjectDocument')    return this.addProjectDocument(stub, params);
+        if (fcn === 'retireProjectDocument') return this.retireProjectDocument(stub, params);
+        if (fcn === 'recordAiAnswer')        return this.recordAiAnswer(stub, params);
 
         // User / auth functions
         if (fcn === 'registerUser')        return this.registerUser(stub, params);
@@ -557,6 +598,112 @@ const PMChaincode = class {
         }
 
         task.attachments.push({ fileName, cid: ipfsCid });
+        task.updatedBy = actorId;
+        await stub.putState(taskKey(taskId), Buffer.from(JSON.stringify(task)));
+        return shim.success(Buffer.from(JSON.stringify(task)));
+    }
+
+    // ─────────────────────────────────────────────
+    // KNOWLEDGE DOCUMENTS AND AI ANSWER RECORDS
+    // ─────────────────────────────────────────────
+    //
+    // The RAG assistant answers questions about a task using the project's
+    // knowledge documents. The ledger does not hold the documents or the answers
+    // themselves (they live on IPFS and off-chain); it holds their FINGERPRINTS:
+    //
+    //   project.knowledge[]  which documents the assistant may use: IPFS CID + SHA-256
+    //   task.aiAnswers[]     for every answer: the question hash, the exact source
+    //                        passages (doc, CID, passage hash), the model and the
+    //                        answer hash
+    //
+    // Both are ordinary state changes, so they appear in getHistoryForKey and in
+    // the audit digest chain. Anyone holding an answer and its sources can later
+    // prove that this is exactly what the assistant said and what it was based on.
+    // All hashing happens in the backend: chaincode only checks the shape.
+
+    async addProjectDocument(stub, params) {
+        if (params.length !== 3) return shim.error('Expected: projectId, documentJson, actorId');
+        const [projectId, docJson, actorId] = params;
+        if (!validActor(actorId)) return shim.error('Missing actor');
+        const project = await this._getProject(stub, projectId);
+        if (!project) return shim.error(`Project ${projectId} does not exist`);
+        if (!isManager(roleOf(project, actorId))) {
+            return shim.error('Permission denied: only project owners and admins can add knowledge documents');
+        }
+        if (project.status === 'archived') return shim.error(`Project ${projectId} is archived (read-only)`);
+
+        let doc;
+        try { doc = JSON.parse(docJson); } catch { return shim.error('Document must be JSON'); }
+        const problem = knowledgeDocProblem(doc);
+        if (problem) return shim.error(problem);
+
+        if (!project.knowledge) project.knowledge = [];
+        if (project.knowledge.some(d => d.docId === doc.docId)) return shim.error(`Document ${doc.docId} already exists`);
+        if (project.knowledge.some(d => d.sha256 === doc.sha256 && !d.retired)) {
+            return shim.error('This document is already in the project knowledge');
+        }
+        project.knowledge.push({
+            docId: doc.docId, fileName: doc.fileName, cid: doc.cid, sha256: doc.sha256,
+            size: doc.size, mimeType: doc.mimeType, addedBy: actorId, addedAt: txTime(stub), retired: false
+        });
+        project.updatedBy = actorId;
+        await stub.putState(projectKey(projectId), Buffer.from(JSON.stringify(project)));
+        return shim.success(Buffer.from(JSON.stringify(project)));
+    }
+
+    // Documents are never deleted (their history must stay checkable); a retired
+    // document is simply no longer used for new answers.
+    async retireProjectDocument(stub, params) {
+        if (params.length !== 3) return shim.error('Expected: projectId, docId, actorId');
+        const [projectId, docId, actorId] = params;
+        if (!validActor(actorId)) return shim.error('Missing actor');
+        const project = await this._getProject(stub, projectId);
+        if (!project) return shim.error(`Project ${projectId} does not exist`);
+        if (!isManager(roleOf(project, actorId))) {
+            return shim.error('Permission denied: only project owners and admins can retire knowledge documents');
+        }
+        const doc = (project.knowledge || []).find(d => d.docId === docId);
+        if (!doc) return shim.error(`Document ${docId} does not exist`);
+        if (doc.retired) return shim.error(`Document ${docId} is already retired`);
+        doc.retired = true;
+        project.updatedBy = actorId;
+        await stub.putState(projectKey(projectId), Buffer.from(JSON.stringify(project)));
+        return shim.success(Buffer.from(JSON.stringify(project)));
+    }
+
+    // Any project member may ask the assistant, so any member may record an answer
+    // (asking changes nothing about the task itself).
+    async recordAiAnswer(stub, params) {
+        if (params.length !== 3) return shim.error('Expected: taskId, recordJson, actorId');
+        const [taskId, recordJson, actorId] = params;
+        if (!validActor(actorId)) return shim.error('Missing actor');
+        const data = await stub.getState(taskKey(taskId));
+        if (!data || data.length === 0) return shim.error(`Task ${taskId} does not exist`);
+        const task = JSON.parse(data.toString());
+        const project = await this._getProject(stub, task.projectId);
+        if (!project || !roleOf(project, actorId)) {
+            return shim.error('Permission denied: only project members can use the assistant');
+        }
+
+        let record;
+        try { record = JSON.parse(recordJson); } catch { return shim.error('Record must be JSON'); }
+        const problem = aiRecordProblem(record, project);
+        if (problem) return shim.error(problem);
+
+        if (!task.aiAnswers) task.aiAnswers = [];
+        if (task.aiAnswers.some(a => a.answerId === record.answerId)) return shim.error(`Answer ${record.answerId} already recorded`);
+        task.aiAnswers.push({
+            answerId: record.answerId,
+            kind: record.kind,
+            askedBy: actorId,
+            askedAt: txTime(stub),
+            questionSha256: record.questionSha256,
+            answerSha256: record.answerSha256,
+            answerCid: record.answerCid || '',
+            model: record.model,
+            promptVersion: record.promptVersion,
+            sources: record.sources.map(s => ({ docId: s.docId, cid: s.cid, chunk: s.chunk, chunkSha256: s.chunkSha256 }))
+        });
         task.updatedBy = actorId;
         await stub.putState(taskKey(taskId), Buffer.from(JSON.stringify(task)));
         return shim.success(Buffer.from(JSON.stringify(task)));

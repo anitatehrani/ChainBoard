@@ -29,7 +29,7 @@ const {
 
 const MIN = 60 * 1000;
 
-function createApp({ ledger, store, mailer, config = {} }) {
+function createApp({ ledger, store, mailer, rag = null, config = {} }) {
     const cfg = {
         googleClientId: null,
         googleVerifier: null,
@@ -42,6 +42,7 @@ function createApp({ ledger, store, mailer, config = {} }) {
             authMax: 15, authWindowMs: 15 * MIN,
             ipMax: 60, ipWindowMs: 15 * MIN,
             mailMax: 6, mailWindowMs: 60 * MIN,
+            aiMax: 40, aiWindowMs: 60 * MIN,
             ...(config.rateLimits || {})
         }
     };
@@ -50,6 +51,7 @@ function createApp({ ledger, store, mailer, config = {} }) {
     const accountLimiter = createLimiter({ windowMs: cfg.rateLimits.authWindowMs, max: cfg.rateLimits.authMax });
     const ipLimiter = createLimiter({ windowMs: cfg.rateLimits.ipWindowMs, max: cfg.rateLimits.ipMax });
     const mailLimiter = createLimiter({ windowMs: cfg.rateLimits.mailWindowMs, max: cfg.rateLimits.mailMax });
+    const aiLimiter = createLimiter({ windowMs: cfg.rateLimits.aiWindowMs, max: cfg.rateLimits.aiMax });
 
     const app = express();
     app.disable('x-powered-by');
@@ -546,6 +548,93 @@ function createApp({ ledger, store, mailer, config = {} }) {
         res.json(await ledger.submit('attachFile', req.params.id, fileName, ipfsCid, req.user.email));
     }));
 
+    // ── KNOWLEDGE AND TASK ASSISTANT (RAG) ─────────────────────────────────
+    // Documents are uploaded as raw bytes with Content-Type application/octet-stream
+    // (so the JSON parser never touches them), the file name in X-File-Name and the
+    // real type in X-File-Type.
+    // The ledger records each document's IPFS CID and SHA-256, and a fingerprint of
+    // every answer; see lib/rag/ and the chaincode section "KNOWLEDGE DOCUMENTS".
+
+    function ragFail(res, err) {
+        if (err instanceof LedgerError) return fail(res, err);
+        // RagError, IPFS and model errors carry a status and a message meant for people.
+        if (err && Number.isInteger(err.status) && err.status >= 400 && err.status < 600 && err.status !== 401) {
+            return res.status(err.status).json({ error: err.message });
+        }
+        return fail(res, err);
+    }
+    const ragWrap = (handler) => (req, res) => {
+        if (!rag) return res.status(503).json({ error: 'The AI assistant is not enabled on this server.' });
+        Promise.resolve(handler(req, res)).catch(err => ragFail(res, err));
+    };
+    // Reads are checked here (the chaincode only guards writes): non-members see nothing.
+    async function memberProject(projectId, email) {
+        const project = await ledger.evaluate('getProject', projectId);
+        const found = (project.members || []).find(m => (typeof m === 'string' ? m : m.id) === email);
+        return found ? project : null;
+    }
+    async function memberTask(taskId, email) {
+        const task = await ledger.evaluate('getTask', taskId);
+        const project = await memberProject(task.projectId, email);
+        return project ? { task, project } : null;
+    }
+    const notMember = res => res.status(403).json({ error: 'Permission denied: only project members can use the project knowledge.' });
+
+    api.get('/projects/:id/knowledge', ragWrap(async (req, res) => {
+        const project = await memberProject(req.params.id, req.user.email);
+        if (!project) return notMember(res);
+        res.json({ documents: project.knowledge || [] });
+    }));
+
+    api.post('/projects/:id/knowledge', express.raw({ type: () => true, limit: '10mb' }), ragWrap(async (req, res) => {
+        let fileName = '';
+        try { fileName = decodeURIComponent(String(req.headers['x-file-name'] || '')); } catch { fileName = ''; }
+        if (!fileName) return res.status(400).json({ error: 'Missing: X-File-Name header' });
+        if (!Buffer.isBuffer(req.body)) return res.status(400).json({ error: 'Send the file bytes as the request body (Content-Type: application/octet-stream).' });
+        // Refuse early (before IPFS) when the person cannot add documents; the chaincode decides again.
+        const project = await memberProject(req.params.id, req.user.email);
+        if (!project) return notMember(res);
+        const me = project.members.find(m => (typeof m === 'string' ? m : m.id) === req.user.email);
+        if (!me || typeof me === 'string' || !['owner', 'admin'].includes(me.role)) {
+            return res.status(403).json({ error: 'Permission denied: only project owners and admins can add knowledge documents' });
+        }
+        const out = await rag.addDocument({
+            projectId: req.params.id, fileName, mimeType: String(req.headers['x-file-type'] || ''), buffer: req.body, actor: req.user.email
+        });
+        res.status(201).json(out);
+    }));
+
+    api.delete('/projects/:id/knowledge/:docId', ragWrap(async (req, res) => {
+        res.json(await ledger.submit('retireProjectDocument', req.params.id, req.params.docId, req.user.email));
+    }));
+
+    api.post('/tasks/:id/assistant', ragWrap(async (req, res) => {
+        const { kind, question } = req.body || {};
+        if (!kind) return res.status(400).json({ error: 'Missing: kind (explain, steps or ask)' });
+        const found = await memberTask(req.params.id, req.user.email);
+        if (!found) return notMember(res);
+        if (rejectIfLimited(res, aiLimiter.hit(`ai|${req.user.email}`))) return;
+        const { bundle, record } = await rag.ask({ ...found, kind, question, actor: req.user.email });
+        res.status(201).json({ answer: bundle, record, verified: true });
+    }));
+
+    api.get('/tasks/:id/assistant', ragWrap(async (req, res) => {
+        const found = await memberTask(req.params.id, req.user.email);
+        if (!found) return notMember(res);
+        res.json({ answers: (await rag.answersFor(found.task)).reverse() });
+    }));
+
+    api.get('/tasks/:id/assistant/:answerId', ragWrap(async (req, res) => {
+        const found = await memberTask(req.params.id, req.user.email);
+        if (!found) return notMember(res);
+        const item = (await rag.answersFor(found.task)).find(a => a.record.answerId === req.params.answerId);
+        if (!item || !item.bundle) return res.status(404).json({ error: 'Answer not found.' });
+        if (req.query.download) {
+            res.setHeader('Content-Disposition', `attachment; filename="${item.record.answerId}.json"`);
+        }
+        res.json(item.bundle);
+    }));
+
     api.use((req, res) => res.status(404).json({ error: 'Not found.' }));
     app.use('/api', api);
 
@@ -569,7 +658,7 @@ function createApp({ ledger, store, mailer, config = {} }) {
     // Housekeeping timers (unref'd so they never keep the process alive).
     const timers = [
         setInterval(() => store.purgeExpired(), 60 * MIN),
-        setInterval(() => { authLimiter.sweep(); accountLimiter.sweep(); ipLimiter.sweep(); mailLimiter.sweep(); }, 10 * MIN)
+        setInterval(() => { authLimiter.sweep(); accountLimiter.sweep(); ipLimiter.sweep(); mailLimiter.sweep(); aiLimiter.sweep(); }, 10 * MIN)
     ];
     timers.forEach(t => t.unref && t.unref());
     app.locals.stopTimers = () => timers.forEach(clearInterval);

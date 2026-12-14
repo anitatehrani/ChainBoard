@@ -12,6 +12,11 @@ const { createFabricLedger } = require('./lib/ledger');
 const { Store } = require('./lib/store');
 const { createMailer } = require('./lib/mailer');
 const { createGoogleVerifier } = require('./auth');
+const { createRagService } = require('./lib/rag/service');
+const { createIpfsClient } = require('./lib/rag/ipfs');
+const { createLocalEmbedder, createHashEmbedder, createEmbedderWithFallback } = require('./lib/rag/embed');
+const { createClaudeLlm } = require('./lib/rag/llm');
+const { KnowledgeIndex } = require('./lib/rag/store');
 
 const googleClientId = process.env.GOOGLE_CLIENT_ID || '';
 const PORT = Number(process.env.PORT) || 3000;
@@ -37,8 +42,22 @@ const mailer = createMailer({
     from: process.env.MAIL_FROM || 'ChainBoard <no-reply@localhost>'
 });
 
+// RAG assistant: project documents on IPFS, a local embedding model, Claude for answers.
+// AI_ASSISTANT=off turns it off; RAG_EMBEDDER=hash skips the model download.
+const dataDir = path.join(__dirname, 'data');
+const rag = process.env.AI_ASSISTANT === 'off' ? null : createRagService({
+    ledger,
+    ipfs: createIpfsClient({ apiUrl: process.env.IPFS_API_URL || 'http://127.0.0.1:5001' }),
+    embedder: process.env.RAG_EMBEDDER === 'hash'
+        ? createHashEmbedder()
+        : createEmbedderWithFallback(createLocalEmbedder({ cacheDir: path.join(dataDir, 'models') })),
+    llm: createClaudeLlm(),
+    index: new KnowledgeIndex({ file: path.join(dataDir, 'knowledge-index.json') }),
+    answersDir: path.join(dataDir, 'ai-answers')
+});
+
 const app = createApp({
-    ledger, store, mailer,
+    ledger, store, mailer, rag,
     config: {
         googleClientId: googleClientId || null,
         googleVerifier: createGoogleVerifier(googleClientId),
@@ -50,7 +69,7 @@ const app = createApp({
 });
 
 const server = app.listen(PORT, () => {
-    console.log(`PM Backend API running on http://localhost:${PORT}  (mail: ${mailer.mode}${googleClientId ? ', Google sign-in on' : ''})`);
+    console.log(`PM Backend API running on http://localhost:${PORT}  (mail: ${mailer.mode}${googleClientId ? ', Google sign-in on' : ''}${rag ? `, AI assistant on (${process.env.CLAUDE_MODEL || 'claude-opus-5-5'})` : ''})`);
 });
 
 function shutdown() {

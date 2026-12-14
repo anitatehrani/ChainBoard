@@ -6,6 +6,7 @@ import { canAddMember, canArchiveProject, roleLabel } from '../permissionLogic'
 import { taskSummary, summaryText } from '../dashboardLogic'
 import { todayISO } from '../boardLogic'
 import { formatWhen } from '../auditLogic'
+import KnowledgePanel from './KnowledgePanel'
 import AuditVerifier from './AuditVerifier'
 import Select from './Select'
 import './project.css'
@@ -54,6 +55,7 @@ function ProjectPage({
   loadProjectHistory, loadingProjHistory, showProjectHistory, projectHistory,
   nameMap, displayName, setDisplayName,
   userDirectory, boardTasks = [], statusMeta,
+  setSelectedProject,
   goTo
 }) {
   const [adding, setAdding] = useState(false)
@@ -190,6 +192,9 @@ function ProjectPage({
           })}
         </ul>
       </section>
+
+      <KnowledgePanel project={selectedProject} isArchived={isArchived} displayName={displayName}
+        canManage={myRole === 'owner' || myRole === 'admin'} onProjectChange={setSelectedProject} />
 
       <section className="card" aria-label="History and verification">
         <div className="proj-section-head">

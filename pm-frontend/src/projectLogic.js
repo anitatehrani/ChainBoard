@@ -63,6 +63,12 @@ export function describeProjectChange(prev, curr, nameOf = x => x) {
   for (const id of before.keys()) if (!now.has(id)) out.push(`${nameOf(id)} left`)
   if (prev.name !== curr.name) out.push('Name edited')
   if (prev.description !== curr.description) out.push('Description edited')
+  const docsBefore = new Map((prev.knowledge || []).map(d => [d.docId, d]))
+  for (const d of curr.knowledge || []) {
+    const old = docsBefore.get(d.docId)
+    if (!old) out.push(`Knowledge document added: ${d.fileName}`)
+    else if (!old.retired && d.retired) out.push(`Knowledge document retired: ${d.fileName}`)
+  }
   return out.length ? out : ['Updated']
 }
 

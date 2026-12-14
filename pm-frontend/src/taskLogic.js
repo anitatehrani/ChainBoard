@@ -31,6 +31,11 @@ export function describeChange(prev, curr, label = s => s) {
   if ((p.attachments || []).length !== (c.attachments || []).length) out.push('File attached')
   if ((p.comments || []).length !== (c.comments || []).length) out.push('Comment added')
   if (!!p.archived !== !!c.archived) out.push(c.archived ? 'Archived' : 'Restored')
+  if ((p.aiAnswers || []).length < (c.aiAnswers || []).length) {
+    const a = c.aiAnswers[c.aiAnswers.length - 1]
+    const n = (a.sources || []).length
+    out.push(`AI answer recorded (${n} source${n === 1 ? '' : 's'})`)
+  }
   return out.length ? out : ['Updated']
 }
 
